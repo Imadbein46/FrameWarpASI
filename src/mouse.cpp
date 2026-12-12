@@ -142,12 +142,17 @@ UINT WINAPI onGetData(HRAWINPUT handle, UINT command, LPVOID data, PUINT size, U
 }
 
 // A game that reads raw input in buffers would not get the passed-on reports: hand its registration back.
+bool giveBack() {
+    g_refused = true;
+    if (!g_takeover.exchange(false)) return false;
+    RAWINPUTDEVICE d{1, 2, g_flags.load(), g_target.load()};
+    o_register(&d, 1, sizeof(d));
+    useLowLevel();
+    return true;
+}
+
 UINT WINAPI onGetBuffer(PRAWINPUT data, PUINT size, UINT headerSize) {
-    if (!g_refused.exchange(true) && g_takeover.exchange(false)) {
-        RAWINPUTDEVICE d{1, 2, g_flags.load(), g_target.load()};
-        o_register(&d, 1, sizeof(d));
-        useLowLevel();
-    }
+    if (!g_refused && giveBack()) logLine("mouse: the game reads raw input in buffers, handing it back");
     return o_getBuffer(data, size, headerSize);
 }
 
@@ -161,7 +166,7 @@ void begin() {
     if (count && count <= 32 && GetRegisteredRawInputDevices(devices, &count, sizeof(RAWINPUTDEVICE)) != UINT(-1))
         for (UINT i = 0; i < count; ++i)
             if (isMouse(devices[i])) {
-                if (redirect(devices[i]) && o_register(&devices[i], 1, sizeof(RAWINPUTDEVICE))) g_takeover = true;
+                if (redirect(devices[i]) && o_register(&devices[i], 1, sizeof(RAWINPUTDEVICE))) { g_takeover = true; logLine("mouse: taking over the game's raw input"); }
                 else useLowLevel();
                 return;
             }
@@ -190,5 +195,6 @@ void start(HWND gameWindow, bool takeover) {
 
 core::MouseHistory::Sample latest() { std::lock_guard<std::mutex> hold(g_lock); return g_history.latest(); }
 core::MouseHistory::Sample at(uint64_t us) { std::lock_guard<std::mutex> hold(g_lock); return g_history.at(us); }
+bool handBack() { return giveBack(); }
 const char* source() { return g_takeover ? "raw input" : g_lowLevel ? "low-level hook" : "none"; }
 }  // namespace mouse
