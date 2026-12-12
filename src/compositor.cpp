@@ -69,6 +69,7 @@ bool Compositor::init(ID3D12Device* device, ID3D12CommandQueue* queue, const std
         SUCCEEDED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) && SUCCEEDED(adapter->GetDesc(&about)))
         nvidia_ = about.VendorId == 0x10DE;
 
+    step("setup: overlay");
     ImGui::CreateContext();
     ImGui::GetIO().IniFilename = nullptr;
     return true;
@@ -202,7 +203,10 @@ void Compositor::blit(Tex& source, int srvSlot, D3D12_CPU_DESCRIPTOR_HANDLE targ
 
 bool Compositor::warp(ID3D12Resource* target, const FrameJob& job) {
     if (!nvidia_) return false;
-    if (!latewarp_.tried()) latewarp_.init(device_.Get(), dir_, dir_ + L"\\FrameWarp-ngx-logs");
+    if (!latewarp_.tried()) {
+        logLine("Frame Warp: starting NGX");
+        latewarp_.init(device_.Get(), dir_, dir_ + L"\\FrameWarp-ngx-logs");
+    }
     if (!latewarp_.ready()) return false;
 
     if (std::memcmp(&maskMade_, &job.mask, sizeof(MaskSpec)) != 0) { waitIdle(); maskMade_ = job.mask; filled_ = false; }
@@ -237,7 +241,12 @@ bool Compositor::warp(ID3D12Resource* target, const FrameJob& job) {
     in.renderedViewToClip = c.projection;
     in.targetWorldToView = c.targetView;
     in.targetViewToClip = c.projection;
-    if (!latewarp_.evaluate(list_.Get(), in)) return false;  // the target is untouched
+    step("Frame Warp: evaluate");
+    if (!latewarp_.evaluate(list_.Get(), in)) {  // the target is untouched
+        if (!warpFailed_) logLine("Frame Warp unavailable: %s. 0xBAD0000B means NGX could not initialise it here", latewarp_.status().c_str());
+        warpFailed_ = true;
+        return false;
+    }
 
     if (direct_) {
         to(output_, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -259,9 +268,10 @@ void Compositor::overlay(ID3D12Resource* target, const FrameJob& job) {
         waitIdle();
         if (imguiFormat_ != DXGI_FORMAT_UNKNOWN) ImGui_ImplDX12_Shutdown();
         if (!ImGui_ImplDX12_Init(device_.Get(), kSlots, format_, srvHeap_.Get(), srvHeap_->GetCPUDescriptorHandleForHeapStart(),
-                                 srvHeap_->GetGPUDescriptorHandleForHeapStart())) { imguiFormat_ = DXGI_FORMAT_UNKNOWN; return; }
+                                 srvHeap_->GetGPUDescriptorHandleForHeapStart())) { logLine("overlay could not be started"); imguiFormat_ = DXGI_FORMAT_UNKNOWN; return; }
         imguiFormat_ = format_;
     }
+    step("overlay: build");
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(float(width_), float(height_));
     const uint64_t now = nowUs();
@@ -293,6 +303,7 @@ void Compositor::overlay(ID3D12Resource* target, const FrameJob& job) {
     }
     ImGui::End();
     ImGui::Render();
+    step("overlay: record");
 
     barrier(target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
     device_->CreateRenderTargetView(target, nullptr, rtv(0));
@@ -321,7 +332,8 @@ void Compositor::readLatency(int i) {
 }
 
 void Compositor::run(ID3D12Resource* target, const FrameJob& job) {
-    if (!job.warp && !job.showStats && !job.showGraph && !job.message) return;
+    if (stalls_ >= 3 || (!job.warp && !job.showStats && !job.showGraph && !job.message)) return;
+    step("frame: preparing textures");
     const D3D12_RESOURCE_DESC desc = target->GetDesc();
     if (!prepare(desc)) {
         static bool said = false;
@@ -333,19 +345,35 @@ void Compositor::run(ID3D12Resource* target, const FrameJob& job) {
     Slot& slot = slots_[i];
     if (fence_->GetCompletedValue() < slot.done) {
         fence_->SetEventOnCompletion(slot.done, event_);
-        if (WaitForSingleObject(event_, 1000) != WAIT_OBJECT_0) return;
+        if (WaitForSingleObject(event_, 1000) != WAIT_OBJECT_0) {
+            // Never stall the game again and again: after three times, stop drawing.
+            logLine("GPU did not finish our work in 1 s (%d of 3)", ++stalls_);
+            return;
+        }
     }
     readLatency(i);
-    if (FAILED(slot.allocator->Reset()) || FAILED(list_->Reset(slot.allocator.Get(), nullptr))) return;
+    step("frame: recording");
+    HRESULT hr = slot.allocator->Reset();
+    if (SUCCEEDED(hr)) hr = list_->Reset(slot.allocator.Get(), nullptr);
+    if (FAILED(hr)) { logLine("command list reset failed: 0x%08lX", static_cast<unsigned long>(hr)); ++stalls_; return; }
     if (job.warp) warp(target, job);
     overlay(target, job);
     list_->EndQuery(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i);
     list_->ResolveQueryData(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i, 1, times_.Get(), UINT64(i) * 8);
-    if (FAILED(list_->Close())) { width_ = 0; return; }  // states are unknown now: remake the textures
+    hr = list_->Close();
+    if (FAILED(hr)) {  // states are unknown now: remake the textures
+        logLine("our command list was refused: 0x%08lX", static_cast<unsigned long>(hr));
+        ++stalls_;
+        width_ = 0;
+        return;
+    }
+    step("frame: submitting");
     ID3D12CommandList* lists[] = {list_.Get()};
     queue_->ExecuteCommandLists(1, lists);
     queue_->Signal(fence_.Get(), ++fenceValue_);
     slot.done = fenceValue_;
     slot.sampleUs = job.sampleUs;
     slot.timed = true;
+    hr = device_->GetDeviceRemovedReason();
+    if (FAILED(hr)) { logLine("the GPU device was lost: 0x%08lX", static_cast<unsigned long>(hr)); stalls_ = 3; }
 }
