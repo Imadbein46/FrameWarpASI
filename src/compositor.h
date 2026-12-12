@@ -71,5 +71,7 @@ private:
     Latewarp latewarp_;
     std::wstring dir_;
     float latencyMs_ = 0;
+    int stalls_ = 0;
+    bool warpFailed_ = false;
     uint64_t lastOverlayUs_ = 0;
 };
