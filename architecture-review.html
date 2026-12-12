@@ -1,0 +1,35 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Architecture review: reflex2-framewarp-reshade</title>
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script type="module">import m from "https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs";m.initialize({startOnLoad:true});</script>
+<style>.c{background:#fff;border:1px solid #e2e8f0;border-radius:.75rem;padding:1.25rem;margin:1rem 0}.b{font-size:.75rem;border-radius:99px;padding:.15rem .6rem;background:#dcfce7}.w{background:#fef9c3}.g{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}</style></head>
+<body class="bg-slate-50 text-slate-800 max-w-4xl mx-auto p-6">
+<h1 class="text-2xl font-bold">Deepening opportunities: reflex2-framewarp-reshade</h1>
+<p>Hot spot: <code>src/framewarp.cpp</code>, 7,923 of the source lines, holding input, cameras, warp, HUD, frame generation and menu together. <code>latewarp.h</code> is already a deep module and is worth keeping.</p>
+
+<section class="c"><h2 class="font-bold">1. Compositor module <span class="b">Strong</span></h2>
+<p><b>Files:</b> framewarp.cpp. <b>Problem:</b> resource states, format choice, copies and the NGX call sit inside the present path with game-specific HUD code. <b>Solution:</b> one module that takes a finished frame and a job. <b>Benefits:</b> locality for graphics bugs; D3D11 and D3D12 get the same leverage.</p>
+<div class="g"><pre class="mermaid">flowchart TD
+P[present] --> A[barriers] & B[formats] & C[NGX] & H[HUD] & O[overlay]</pre><pre class="mermaid">flowchart TD
+P[present] --> M[Compositor run] --> I[barriers, formats, NGX, overlay]</pre></div></section>
+
+<section class="c"><h2 class="font-bold">2. Mouse feed module <span class="b">Strong</span></h2>
+<p><b>Files:</b> framewarp.cpp. <b>Problem:</b> takeover, report storage and the reader's guesses about what the game has read are spread out. <b>Solution:</b> one interface, "totals at time t". <b>Benefits:</b> two real adapters (raw input takeover, low-level hook) sit at one seam.</p>
+<div class="g"><pre class="mermaid">flowchart LR
+W[warp] --> R[raw window] & K[kept reports] & G[game took]</pre><pre class="mermaid">flowchart LR
+W[warp] --> F[latest / at] --> R[takeover] & L[LL hook]</pre></div></section>
+
+<section class="c"><h2 class="font-bold">3. Graphics API seam <span class="b">Strong</span></h2>
+<p><b>Files:</b> framewarp.cpp. <b>Problem:</b> D3D12 and one game's Streamline are assumed throughout. <b>Solution:</b> both APIs hand over a D3D12 texture; D3D11 crosses a bridge adapter. <b>Benefits:</b> one renderer, two adapters.</p>
+<div class="g"><pre class="mermaid">flowchart TD
+S[D3D12 + Streamline] --> W[warp]</pre><pre class="mermaid">flowchart TD
+A[D3D12 adapter] --> C[Compositor]
+B[D3D11 bridge] --> C</pre></div></section>
+
+<section class="c"><h2 class="font-bold">4. Pure frame maths <span class="b w">Worth exploring</span></h2>
+<p><b>Files:</b> framewarp.cpp. <b>Problem:</b> camera maths needs a running game to check. <b>Solution:</b> a module with no Windows or graphics types. <b>Benefits:</b> the interface is the test surface.</p>
+<div class="g"><pre class="mermaid">flowchart LR
+T[test] --> G[running game] --> M[maths]</pre><pre class="mermaid">flowchart LR
+T[test] --> M[core.h]</pre></div></section>
+
+<h2 class="text-xl font-bold">Top recommendation</h2><p>Compositor first: it is where both APIs, the warp and the overlay meet. The plugin already follows 1 to 4. A later candidate is late latching, hidden inside the Compositor.</p>
+</body></html>
