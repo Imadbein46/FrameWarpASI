@@ -10,6 +10,8 @@ void start(HWND gameWindow, bool takeover);  // cheap to call every frame; MinHo
 core::MouseHistory::Sample latest();
 core::MouseHistory::Sample at(uint64_t us);
 const char* source();
+bool handBack();  // stop taking over raw input and watch with the hook instead; false if not taking over
 }
 uint64_t nowUs();
 void logLine(const char* fmt, ...);
+void step(const char* what);  // remembered for crash reports; logged during the first frames
