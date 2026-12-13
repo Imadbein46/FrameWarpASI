@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <vector>
 #include "compositor.h"
 #include "mouse.h"
 
@@ -62,20 +63,46 @@ static void writeLog(const char* fmt, va_list args) {
 void logLine(const char* fmt, ...) { va_list a; va_start(a, fmt); writeLog(fmt, a); va_end(a); }
 void logf(const char* fmt, ...) { va_list a; va_start(a, fmt); writeLog(fmt, a); va_end(a); }  // used by latewarp.cpp
 
-// Names a crash in the log: faults inside this plugin, and jumps to address zero.
+static const char* g_step = "startup";
+static bool g_trace = true;
+void step(const char* what) {
+    g_step = what;
+    if (g_trace) logLine("  step: %s", what);
+}
+static void describe(const void* at, char* out, size_t size) {
+    HMODULE owner = nullptr;
+    char name[MAX_PATH] = "unknown";
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(at), &owner))
+        GetModuleFileNameA(owner, name, MAX_PATH);
+    const char* slash = std::strrchr(name, '\\');
+    std::snprintf(out, size, "%s+0x%llX", slash ? slash + 1 : name,
+                  static_cast<unsigned long long>(reinterpret_cast<const char*>(at) - reinterpret_cast<const char*>(owner)));
+}
+// Writes the first few faults in the process. Games may raise and handle some themselves; the last one before the
+// log ends is the one that matters.
 static LONG CALLBACK onFault(EXCEPTION_POINTERS* e) {
     static LONG said = 0;
     const DWORD code = e->ExceptionRecord->ExceptionCode;
     if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION) return EXCEPTION_CONTINUE_SEARCH;
-    void* at = e->ExceptionRecord->ExceptionAddress;
-    HMODULE owner = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(at), &owner);
-    if ((owner == g_module || !at) && InterlockedIncrement(&said) <= 3) {
-        if (!at) logLine("CRASH: something in the game's process jumped to address 0 (may or may not be this plugin's doing)");
-        else logLine("CRASH 0x%08lX at FrameWarp.asi+0x%llX", code,
-                     static_cast<unsigned long long>(reinterpret_cast<char*>(at) - reinterpret_cast<char*>(g_module)));
+    if (InterlockedIncrement(&said) <= 8) {
+        char where[320];
+        describe(e->ExceptionRecord->ExceptionAddress, where, sizeof(where));
+        logLine("fault 0x%08lX in %s (our last step: %s)", code, where, g_step);
     }
     return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// What else is in the process that also works on the picture.
+static void logCompany() {
+    for (const char* name : {"sl.interposer.dll", "sl.dlss_g.dll", "nvngx_dlssg.dll", "nvngx_latewarp.dll", "ReShade64.dll", "OptiScaler.dll",
+                             "amd_fidelityfx_dx12.dll", "libxess.dll", "RTSSHooks64.dll", "gameoverlayrenderer64.dll"})
+        if (GetModuleHandleA(name)) logLine("loaded: %s", name);
+    for (const char* name : {"dxgi.dll", "d3d12.dll", "winmm.dll", "version.dll"}) {
+        HMODULE m = GetModuleHandleA(name);
+        char path[MAX_PATH], windows[MAX_PATH];
+        if (m && GetModuleFileNameA(m, path, MAX_PATH) && GetWindowsDirectoryA(windows, MAX_PATH) && _strnicmp(path, windows, std::strlen(windows)))
+            logLine("loaded from the game's side: %s", path);
+    }
 }
 
 // ---------------------------------------------------------------- settings
@@ -177,7 +204,7 @@ static void afterPresent(bool wanted, IUnknown* device) {
 static std::recursive_mutex g_lock;
 // The D3D holders below are never destroyed: releasing graphics objects during process exit can hang or crash.
 static auto& g_queues = *new std::map<IDXGISwapChain*, ComPtr<ID3D12CommandQueue>>;  // filled by the factory hooks
-static auto& g_seenQueue = *new ComPtr<ID3D12CommandQueue>;                          // fallback: seen in ExecuteCommandLists
+static auto& g_seen = *new std::vector<ComPtr<ID3D12CommandQueue>>;                   // direct queues seen at work
 static auto& g_wantDevice = *new ComPtr<ID3D12Device>;
 static thread_local bool t_inside = false;
 
@@ -269,9 +296,22 @@ struct Renderer {
 static auto& g_renderer = *new std::unique_ptr<Renderer>;
 
 static void hookQueueFallback(ID3D12Device* device);
+
+// A D3D12 swap chain keeps a pointer to its queue. Look for one of the queues seen at work inside the object.
+static ID3D12CommandQueue* queueInside(IDXGISwapChain* chain) {
+    for (size_t offset = 0; offset < 4096; offset += sizeof(void*)) {
+        void* value = nullptr;
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<char*>(chain) + offset, &value, sizeof(value), &got)) break;
+        for (auto& q : g_seen)
+            if (value == q.Get()) return q.Get();
+    }
+    return nullptr;
+}
 static bool g_failed;  // the last makeRenderer failed for a reason that will not mend by next frame
 
 static std::unique_ptr<Renderer> makeRenderer(IDXGISwapChain* chain) {
+    step("setup: asking the swap chain for its device");
     auto r = std::make_unique<Renderer>();
     r->chain = chain;
     if (FAILED(chain->GetDevice(IID_PPV_ARGS(&r->identity)))) return nullptr;
@@ -284,10 +324,14 @@ static std::unique_ptr<Renderer> makeRenderer(IDXGISwapChain* chain) {
         if (found != g_queues.end()) queue = found->second.Get();
         else {  // the swap chain was made before our hooks: watch for the game's direct queue
             hookQueueFallback(d12.Get());
-            ComPtr<ID3D12Device> owner;
-            if (g_seenQueue && SUCCEEDED(g_seenQueue->GetDevice(IID_PPV_ARGS(&owner))) && owner == d12) queue = g_seenQueue.Get();
+            queue = queueInside(chain);
+            if (queue) logLine("command queue: found inside the swap chain");
         }
-        if (!queue) return nullptr;
+        if (!queue) {
+            static int tries = 0;
+            if (++tries == 300) logLine("command queue of this swap chain not found (%u seen): nothing is drawn", unsigned(g_seen.size()));
+            return nullptr;
+        }
         r->queue = queue;
         r->gameDevice = d12;
         device = d12.Get();
@@ -297,6 +341,7 @@ static std::unique_ptr<Renderer> makeRenderer(IDXGISwapChain* chain) {
         device = r->device12.Get();
         queue = r->queue.Get();
     } else return nullptr;
+    step("setup: making the drawing objects");
     r->compositor = std::make_unique<Compositor>();
     if (!r->compositor->init(device, queue, g_dir)) { logLine("compositor could not be made"); g_failed = true; return nullptr; }
     logLine("running on %s", d11 ? "D3D11 (through the D3D12 bridge)" : "D3D12");
@@ -353,6 +398,7 @@ static void hotkeys(bool front) {
             calibrating = false;
             const float v = core::degreesPerCountFromFullTurn(mouse::latest().x - calibrateFrom);
             if (v > 0) { c.degreesPerCount = v; save(L"DegreesPerCount", v); notice("Calibrated: %.5f deg/count", v); }
+            else if (mouse::handBack()) notice("No mouse movement seen. Switched mouse method: calibrate again");
             else notice("Calibration failed: too little mouse movement");
         }
     }
@@ -374,7 +420,10 @@ static void onFrame(IDXGISwapChain* chain) {
         if (chain == failedChain && now - failedAt < 10000000) return;
         g_renderer.reset();
         g_failed = false;
-        logLine("preparing a %ux%u swap chain", desc.BufferDesc.Width, desc.BufferDesc.Height);
+        static IDXGISwapChain* told = nullptr;  // once per swap chain: this is retried until the queue is seen
+        if (chain != told) logLine("preparing a %ux%u swap chain", desc.BufferDesc.Width, desc.BufferDesc.Height);
+        g_trace = chain != told;
+        told = chain;
         g_renderer = makeRenderer(chain);
         if (!g_renderer) {
             if (g_failed) { failedChain = chain; failedAt = now; }
@@ -418,11 +467,17 @@ static void onFrame(IDXGISwapChain* chain) {
     job.mouseSource = mouse::source();
     job.degreesPerCount = c.degreesPerCount;
     job.message = now < g_messageUntil ? g_message : nullptr;
-    static bool first = true;
-    if (first) logLine("first frame: drawing");
+    static unsigned long long frames = 0;
+    ++frames;
+    g_trace = frames <= 3;
+    if (frames == 1) logCompany();
+    if (g_trace) logLine("frame %llu: drawing (warp %d, overlay %d/%d, format %u, swap effect %u)", frames, job.warp, job.showStats,
+                         job.showGraph, unsigned(desc.BufferDesc.Format), unsigned(desc.SwapEffect));
+    step("drawing");
     g_renderer->frame(job);
-    if (first) logLine("first frame: done");
-    first = false;
+    step("back in the game");
+    if (frames == 3 || frames == 100 || frames == 1000) logLine("frame %llu: still running", frames);
+    g_trace = false;
 }
 
 // ---------------------------------------------------------------- hooks
@@ -514,7 +569,9 @@ static void STDMETHODCALLTYPE onExecute(ID3D12CommandQueue* q, UINT n, ID3D12Com
     if (!t_inside && q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
         ComPtr<ID3D12Device> device;
         std::unique_lock<std::recursive_mutex> hold(g_lock, std::try_to_lock);
-        if (hold.owns_lock() && SUCCEEDED(q->GetDevice(IID_PPV_ARGS(&device))) && device == g_wantDevice) g_seenQueue = q;
+        if (hold.owns_lock() && g_seen.size() < 16 && SUCCEEDED(q->GetDevice(IID_PPV_ARGS(&device))) && device == g_wantDevice &&
+            std::none_of(g_seen.begin(), g_seen.end(), [q](const auto& have) { return have.Get() == q; }))
+            g_seen.emplace_back(q);
     }
     o_execute(q, n, lists);
 }
@@ -686,7 +743,7 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID) {
         g_module = module;
         DisableThreadLibraryCalls(module);
         openLog();
-        logLine("FrameWarp 2 (" __DATE__ ") loaded");
+        logLine("FrameWarp 3 (" __DATE__ ") loaded");
     }
     return TRUE;
 }
