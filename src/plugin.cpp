@@ -202,7 +202,7 @@ static void afterPresent(bool wanted, IUnknown* device) {
 
 // ---------------------------------------------------------------- adapters
 static std::recursive_mutex g_lock;
-static volatile LONG g_presents, g_queueCount, g_drawing;
+static volatile LONG g_presents, g_queueCount, g_drawing, g_calls, g_inPresent;
 // The D3D holders below are never destroyed: releasing graphics objects during process exit can hang or crash.
 static auto& g_queues = *new std::map<IDXGISwapChain*, ComPtr<ID3D12CommandQueue>>;  // filled by the factory hooks
 static auto& g_seen = *new std::vector<ComPtr<ID3D12CommandQueue>>;                   // direct queues seen at work
@@ -496,22 +496,29 @@ static ExecuteFn o_execute;
 // The lock is not held over the real Present: it can wait for the window's thread, which may be waiting for us.
 template <class Call>
 static HRESULT present(IDXGISwapChain* chain, UINT flags, Call original) {
+    InterlockedIncrement(&g_calls);
     if (t_inside || (flags & DXGI_PRESENT_TEST)) return original();
     InterlockedIncrement(&g_presents);
-    t_inside = true;
+    struct Inside { Inside() { t_inside = true; } ~Inside() { t_inside = false; } } inside;  // cleared even if Present throws
     {
         std::lock_guard<std::recursive_mutex> hold(g_lock);
         onFrame(chain);
     }
+    InterlockedIncrement(&g_inPresent);
     const HRESULT hr = original();
+    InterlockedDecrement(&g_inPresent);
+    step("after the game's Present");
     ComPtr<IUnknown> device;
     {
         std::lock_guard<std::recursive_mutex> hold(g_lock);
         if (FAILED(hr)) { logLine("Present failed: 0x%08lX", static_cast<unsigned long>(hr)); g_renderer.reset(); }
         else if (g_renderer && g_renderer->chain == chain) device = g_renderer->gameDevice;
     }
-    if (device) reflex::afterPresent(g_cfg.reflex, device.Get());
-    t_inside = false;
+    if (device) {
+        step("Reflex sleep");
+        reflex::afterPresent(g_cfg.reflex, device.Get());
+    }
+    step("present returned to the game");
     return hr;
 }
 // Our commands may use the back buffers: let them finish before the game resizes.
@@ -526,47 +533,77 @@ template <class F> static void hook(void* target, F detour, F* original) {
     if (made != MH_OK || MH_EnableHook(target) != MH_OK) logLine("a hook could not be set");
 }
 
-// Two copies, because a second swap chain class (a D3D12 one on Wine, a wrapper's) has functions of its own.
-template <int N> struct ChainHooks {
-    static inline PresentFn o_present;
-    static inline Present1Fn o_present1;
-    static inline ResizeFn o_resize;
-    static inline Resize1Fn o_resize1;
-    static HRESULT STDMETHODCALLTYPE onPresent(IDXGISwapChain* s, UINT sync, UINT flags) {
-        return present(s, flags, [&] { return o_present(s, sync, flags); });
-    }
-    static HRESULT STDMETHODCALLTYPE onPresent1(IDXGISwapChain1* s, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* p) {
-        return present(s, flags, [&] { return o_present1(s, sync, flags, p); });
-    }
-    static HRESULT STDMETHODCALLTYPE onResize(IDXGISwapChain* s, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT flags) {
-        beforeResize(s);
-        return o_resize(s, n, w, h, f, flags);
-    }
-    static HRESULT STDMETHODCALLTYPE onResize1(IDXGISwapChain3* s, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT flags, const UINT* masks,
-                                               IUnknown* const* queues) {
-        beforeResize(s);
-        return o_resize1(s, n, w, h, f, flags, masks, queues);
-    }
-    static void install(IDXGISwapChain* chain) {
-        hook(slotOf(chain, 8), &onPresent, &o_present);
-        hook(slotOf(chain, 13), &onResize, &o_resize);
-        ComPtr<IDXGISwapChain1> chain1;
-        if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&chain1)))) hook(slotOf(chain1.Get(), 22), &onPresent1, &o_present1);
-        ComPtr<IDXGISwapChain3> chain3;
-        if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&chain3)))) hook(slotOf(chain3.Get(), 39), &onResize1, &o_resize1);
-    }
-};
+// The swap chain's functions are replaced in its function table, not by patching their code: RivaTuner and others
+// patch the same code and can wipe out a second patch. One entry for each kind of table seen.
 static volatile LONG g_chainSeen;
+constexpr int kEntries = 4;
+static const int kSlot[kEntries] = {8, 13, 22, 39};  // Present, ResizeBuffers, Present1, ResizeBuffers1
+struct Table { void** vtable; void* original[kEntries]; };
+static Table g_tables[8];
+static volatile LONG g_tableCount;
+
+template <class F> static F originalOf(void* object, int which) {
+    void** vtable = *static_cast<void***>(object);
+    for (LONG i = 0; i < g_tableCount; ++i)
+        if (g_tables[i].vtable == vtable && g_tables[i].original[which]) return reinterpret_cast<F>(g_tables[i].original[which]);
+    return reinterpret_cast<F>(g_tables[0].original[which]);  // a copy of a table we patched
+}
+static HRESULT STDMETHODCALLTYPE onPresent(IDXGISwapChain* s, UINT sync, UINT flags) {
+    const auto original = originalOf<PresentFn>(s, 0);
+    return present(s, flags, [&] { return original(s, sync, flags); });
+}
+static HRESULT STDMETHODCALLTYPE onResize(IDXGISwapChain* s, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT flags) {
+    beforeResize(s);
+    return originalOf<ResizeFn>(s, 1)(s, n, w, h, f, flags);
+}
+static HRESULT STDMETHODCALLTYPE onPresent1(IDXGISwapChain1* s, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* p) {
+    const auto original = originalOf<Present1Fn>(s, 2);
+    return present(s, flags, [&] { return original(s, sync, flags, p); });
+}
+static HRESULT STDMETHODCALLTYPE onResize1(IDXGISwapChain3* s, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT flags, const UINT* masks,
+                                           IUnknown* const* queues) {
+    beforeResize(s);
+    return originalOf<Resize1Fn>(s, 3)(s, n, w, h, f, flags, masks, queues);
+}
+
+// Caller holds hookChain's lock.
+static void patch(IUnknown* object, int which, void* detour) {
+    void** vtable = *reinterpret_cast<void***>(object);
+    void** slot = &vtable[kSlot[which]];
+    if (*slot == detour) return;
+    Table* table = nullptr;
+    for (LONG i = 0; i < g_tableCount; ++i)
+        if (g_tables[i].vtable == vtable) table = &g_tables[i];
+    if (!table) {
+        if (g_tableCount >= 8) return;
+        table = &g_tables[g_tableCount];
+        table->vtable = vtable;
+        InterlockedIncrement(&g_tableCount);
+        if (which == 0) logLine("game swap chain: hooked");
+    }
+    if (table->original[which]) return;  // someone else has since replaced our entry and calls it: leave it
+    MEMORY_BASIC_INFORMATION about{};
+    VirtualQuery(slot, &about, sizeof(about));
+    const bool runs = (about.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+    DWORD old = 0;
+    if (!VirtualProtect(slot, sizeof(void*), runs ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE, &old)) {
+        logLine("a swap chain entry could not be changed: error %lu", GetLastError());
+        return;
+    }
+    table->original[which] = *slot;
+    InterlockedExchangePointer(slot, detour);
+    VirtualProtect(slot, sizeof(void*), old, &old);
+}
 static void hookChain(IDXGISwapChain* chain) {
-    static void* known[2];
     static SRWLOCK lock = SRWLOCK_INIT;  // called from the game's threads and from ours
     struct Held { Held() { AcquireSRWLockExclusive(&lock); } ~Held() { ReleaseSRWLockExclusive(&lock); } } held;
-    void* target = slotOf(chain, 8);
-    if (target == known[0] || target == known[1]) return;
     InterlockedExchange(&g_chainSeen, 1);
-    if (!known[0]) { known[0] = target; ChainHooks<0>::install(chain); logLine("game swap chain: hooked"); }
-    else if (!known[1]) { known[1] = target; ChainHooks<1>::install(chain); }
-    else logLine("a third kind of swap chain is left alone");
+    patch(chain, 0, reinterpret_cast<void*>(&onPresent));
+    patch(chain, 1, reinterpret_cast<void*>(&onResize));
+    ComPtr<IDXGISwapChain1> chain1;
+    if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&chain1)))) patch(chain1.Get(), 2, reinterpret_cast<void*>(&onPresent1));
+    ComPtr<IDXGISwapChain3> chain3;
+    if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&chain3)))) patch(chain3.Get(), 3, reinterpret_cast<void*>(&onResize1));
 }
 static void STDMETHODCALLTYPE onExecute(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) {
     if (!t_inside && q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
@@ -696,8 +733,15 @@ static BOOL CALLBACK isGameWindow(HWND w, LPARAM found) {
 static DWORD WINAPI watchdog(void*) {
     for (int i = 1; i <= 18; ++i) {
         Sleep(10000);
-        logLine("status at %d s: %ld presents seen, %ld queues seen, %s, last step: %s", i * 10, g_presents, g_queueCount,
-                g_drawing ? "drawing" : "not drawing", g_step);
+        logLine("status at %d s: %ld presents handled of %ld calls, %ld inside the game's Present now, %ld queues seen, %s, last step: %s",
+                i * 10, g_presents, g_calls, g_inPresent, g_queueCount, g_drawing ? "drawing" : "not drawing", g_step);
+        for (LONG t = 0; t < g_tableCount; ++t) {
+            void* now = g_tables[t].vtable[8];
+            if (now == reinterpret_cast<void*>(&onPresent)) continue;
+            char where[320];
+            describe(now, where, sizeof(where));
+            logLine("  our Present entry was replaced by %s", where);
+        }
     }
     return 0;
 }
@@ -758,7 +802,7 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID) {
         g_module = module;
         DisableThreadLibraryCalls(module);
         openLog();
-        logLine("FrameWarp 4 (" __DATE__ ") loaded");
+        logLine("FrameWarp 5 (" __DATE__ ") loaded");
     }
     return TRUE;
 }
