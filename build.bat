@@ -30,7 +30,7 @@ if not exist build\obj mkdir build\obj
 set "NGX=deps\Streamline\external\ngx-sdk"
 set "M=deps\minhook\src"
 set "I=deps\imgui"
-cl /nologo /std:c++20 /O2 /EHsc /MD /LD /W3 /permissive- /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR /Zi /Fd:build\obj\ ^
+cl /nologo /std:c++20 /O2 /EHsc /MD /LD /W3 /permissive- /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR /DNDEBUG /Zi /Fd:build\obj\ ^
   /I src /I deps\minhook\include /I %I% /I %I%\backends /I "%NGX%\include" ^
   src\plugin.cpp src\compositor.cpp src\mouse.cpp src\latewarp.cpp ^
   %I%\imgui.cpp %I%\imgui_draw.cpp %I%\imgui_tables.cpp %I%\imgui_widgets.cpp %I%\backends\imgui_impl_dx12.cpp ^
