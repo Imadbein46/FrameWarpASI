@@ -202,10 +202,10 @@ static void afterPresent(bool wanted, IUnknown* device) {
 
 // ---------------------------------------------------------------- adapters
 static std::recursive_mutex g_lock;
+static volatile LONG g_presents, g_queueCount, g_drawing;
 // The D3D holders below are never destroyed: releasing graphics objects during process exit can hang or crash.
 static auto& g_queues = *new std::map<IDXGISwapChain*, ComPtr<ID3D12CommandQueue>>;  // filled by the factory hooks
 static auto& g_seen = *new std::vector<ComPtr<ID3D12CommandQueue>>;                   // direct queues seen at work
-static auto& g_wantDevice = *new ComPtr<ID3D12Device>;
 static thread_local bool t_inside = false;
 
 struct Renderer {
@@ -329,7 +329,8 @@ static std::unique_ptr<Renderer> makeRenderer(IDXGISwapChain* chain) {
         }
         if (!queue) {
             static int tries = 0;
-            if (++tries == 300) logLine("command queue of this swap chain not found (%u seen): nothing is drawn", unsigned(g_seen.size()));
+            if (++tries == 1 || tries == 60 || tries == 300)
+                logLine("waiting for the command queue of swap chain %p (try %d, %u queues seen)", chain, tries, unsigned(g_seen.size()));
             return nullptr;
         }
         r->queue = queue;
@@ -421,7 +422,7 @@ static void onFrame(IDXGISwapChain* chain) {
         g_renderer.reset();
         g_failed = false;
         static IDXGISwapChain* told = nullptr;  // once per swap chain: this is retried until the queue is seen
-        if (chain != told) logLine("preparing a %ux%u swap chain", desc.BufferDesc.Width, desc.BufferDesc.Height);
+        if (chain != told) logLine("preparing a %ux%u swap chain %p", desc.BufferDesc.Width, desc.BufferDesc.Height, chain);
         g_trace = chain != told;
         told = chain;
         g_renderer = makeRenderer(chain);
@@ -474,6 +475,7 @@ static void onFrame(IDXGISwapChain* chain) {
     if (g_trace) logLine("frame %llu: drawing (warp %d, overlay %d/%d, format %u, swap effect %u)", frames, job.warp, job.showStats,
                          job.showGraph, unsigned(desc.BufferDesc.Format), unsigned(desc.SwapEffect));
     step("drawing");
+    g_drawing = 1;
     g_renderer->frame(job);
     step("back in the game");
     if (frames == 3 || frames == 100 || frames == 1000) logLine("frame %llu: still running", frames);
@@ -495,6 +497,7 @@ static ExecuteFn o_execute;
 template <class Call>
 static HRESULT present(IDXGISwapChain* chain, UINT flags, Call original) {
     if (t_inside || (flags & DXGI_PRESENT_TEST)) return original();
+    InterlockedIncrement(&g_presents);
     t_inside = true;
     {
         std::lock_guard<std::recursive_mutex> hold(g_lock);
@@ -569,9 +572,11 @@ static void STDMETHODCALLTYPE onExecute(ID3D12CommandQueue* q, UINT n, ID3D12Com
     if (!t_inside && q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
         ComPtr<ID3D12Device> device;
         std::unique_lock<std::recursive_mutex> hold(g_lock, std::try_to_lock);
-        if (hold.owns_lock() && g_seen.size() < 16 && SUCCEEDED(q->GetDevice(IID_PPV_ARGS(&device))) && device == g_wantDevice &&
-            std::none_of(g_seen.begin(), g_seen.end(), [q](const auto& have) { return have.Get() == q; }))
+        if (hold.owns_lock() && g_seen.size() < 32 &&
+            std::none_of(g_seen.begin(), g_seen.end(), [q](const auto& have) { return have.Get() == q; })) {
             g_seen.emplace_back(q);
+            InterlockedExchange(&g_queueCount, LONG(g_seen.size()));
+        }
     }
     o_execute(q, n, lists);
 }
@@ -580,6 +585,7 @@ static void remember(IUnknown* device, IDXGISwapChain* chain) {
     if (device && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&q)))) {
         std::lock_guard<std::recursive_mutex> hold(g_lock);
         g_queues[chain] = q;
+        logLine("swap chain made: %p, its command queue is known", chain);
     }
     hookChain(chain);
 }
@@ -645,7 +651,6 @@ static HRESULT WINAPI onDeviceAndChain(IDXGIAdapter* a, D3D_DRIVER_TYPE type, HM
 }
 
 static void hookQueueFallback(ID3D12Device* device) {
-    g_wantDevice = device;
     static bool done = false;
     if (done) return;
     done = true;
@@ -688,6 +693,15 @@ static BOOL CALLBACK isGameWindow(HWND w, LPARAM found) {
         *reinterpret_cast<bool*>(found) = true;
     return TRUE;
 }
+static DWORD WINAPI watchdog(void*) {
+    for (int i = 1; i <= 18; ++i) {
+        Sleep(10000);
+        logLine("status at %d s: %ld presents seen, %ld queues seen, %s, last step: %s", i * 10, g_presents, g_queueCount,
+                g_drawing ? "drawing" : "not drawing", g_step);
+    }
+    return 0;
+}
+
 static DWORD WINAPI lateStart(void*) {
     for (int shown = 0; shown < 100 && !g_chainSeen;) {  // 10 seconds with a window on screen
         Sleep(100);
@@ -735,6 +749,7 @@ extern "C" __declspec(dllexport) void InitializeASI() {
     if (MH_Initialize() != MH_OK) { logLine("MinHook did not start"); return; }
     hookStartup();
     CloseHandle(CreateThread(nullptr, 0, lateStart, nullptr, 0, nullptr));
+    CloseHandle(CreateThread(nullptr, 0, watchdog, nullptr, 0, nullptr));
     logLine("InitializeASI: done, waiting for the game's swap chain");
 }
 
@@ -743,7 +758,7 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID) {
         g_module = module;
         DisableThreadLibraryCalls(module);
         openLog();
-        logLine("FrameWarp 3 (" __DATE__ ") loaded");
+        logLine("FrameWarp 4 (" __DATE__ ") loaded");
     }
     return TRUE;
 }
