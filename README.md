@@ -16,7 +16,7 @@ NVIDIA's `nvngx_latewarp.dll` turns it towards where the mouse points now.
 | D3D11 path (bridge to D3D12) | **Never run** (Wine lacks the shared fences it needs) |
 | Frame Warp itself | **Never run** (needs an RTX card and NVIDIA's DLL) |
 | Reflex low latency | **Never run** (needs an NVIDIA driver) |
-| Real games, real mouse | **Crash on launch reported for the first version; cause unknown, fix unconfirmed** |
+| Real games (version 2, reported by the tester) | Overlay and Frame Warp ran in one game. Some setups only work with ReShade or OptiScaler present: **cause unknown**. NGX refused the feature (0xBAD0000B) in one game |
 
 ## Build
 
@@ -77,6 +77,12 @@ Send `FrameWarp.log`, the loader's log (named after the loader, e.g. `version.lo
 startup got. **No `FrameWarp.log` in either place means the plugin was never started.**
 
 If F11 reports too little mouse movement, the plugin is not seeing the mouse in that game.
+
+## Frame Warp error 0xBAD0000B
+
+NVIDIA's library could not initialise the feature in that game. The overlay and Reflex low latency keep working. The
+cause is not known. Worth trying, one at a time: run without ReShade/OptiScaler or frame generation, use a lower
+resolution, update the GPU driver, or try a different copy of `nvngx_latewarp.dll`.
 
 ## Credits
 
