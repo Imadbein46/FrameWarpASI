@@ -107,7 +107,8 @@ static void logCompany() {
 
 // ---------------------------------------------------------------- settings
 struct Settings {
-    bool enabled = true, rawInput = true;
+    bool enabled = true, rawInput = true, thirdPerson = false, showRegion = false;
+    float region[4] = {0.55f, 0.62f, 0.09f, 0.28f};
     bool warp = true, reflex = false, stats = true, graph = true, invertY = false, warpWithCursor = false;
     float fov = 90, degreesPerCount = 0.022f, delayFrames = 1.0f;
     int keyStats = VK_F6, keyGraph = VK_F7, keyWarp = VK_F8, keyReflex = VK_F9, keyCalibrate = VK_F11;
@@ -132,6 +133,15 @@ static void loadSettings() {
     Settings& c = g_cfg;
     c.enabled = readInt(L"Enabled", c.enabled);
     c.rawInput = readInt(L"RawInput", c.rawInput);
+    c.thirdPerson = readInt(L"ThirdPerson", c.thirdPerson);
+    c.showRegion = readInt(L"ShowCharacterRegion", c.showRegion);
+    {
+        wchar_t text[96];
+        GetPrivateProfileStringW(L"FrameWarp", L"Character", L"", text, 96, g_ini.c_str());
+        float r[4];
+        if (std::swscanf(text, L"%f,%f,%f,%f", &r[0], &r[1], &r[2], &r[3]) == 4 && r[2] > 0.01f && r[3] > 0.01f)
+            for (int i = 0; i < 4; ++i) c.region[i] = std::clamp(r[i], 0.0f, 1.0f);
+    }
     c.warp = readInt(L"FrameWarp", c.warp);
     c.reflex = readInt(L"ReflexLowLatency", c.reflex);
     c.stats = readInt(L"ShowFpsLatency", c.stats);
@@ -367,6 +377,7 @@ static void hotkeys(bool front) {
     static bool was[256];
     static int64_t calibrateFrom;
     static bool calibrating = false;
+    static uint64_t calibrateAt = 0;
     auto pressed = [&](int key) {
         key &= 255;
         const bool down = (GetAsyncKeyState(key) & 0x8000) != 0;
@@ -382,7 +393,10 @@ static void hotkeys(bool front) {
     };
     if (pressed(c.keyStats)) toggle(c.stats, L"ShowFpsLatency", "FPS and latency");
     if (pressed(c.keyGraph)) toggle(c.graph, L"ShowFrameGraph", "Frame graph");
-    if (pressed(c.keyWarp)) toggle(c.warp, L"FrameWarp", "Reflex 2 Frame Warp");
+    if (pressed(c.keyWarp)) {
+        if (GetAsyncKeyState(VK_CONTROL) & 0x8000) toggle(c.thirdPerson, L"ThirdPerson", "Third-person camera model");
+        else toggle(c.warp, L"FrameWarp", "Reflex 2 Frame Warp");
+    }
     if (pressed(c.keyReflex)) toggle(c.reflex, L"ReflexLowLatency", "Reflex low latency");
     const bool up = pressed(VK_PRIOR), down = pressed(VK_NEXT);
     if ((up || down) && (GetAsyncKeyState(VK_CONTROL) & 0x8000)) {
@@ -393,14 +407,27 @@ static void hotkeys(bool front) {
     if (pressed(c.keyCalibrate)) {
         if (!calibrating) {
             calibrateFrom = mouse::latest().x;
+            calibrateAt = nowUs();
             calibrating = true;
             notice("Calibrating: turn exactly one full circle, then press the key again");
+        } else if (nowUs() - calibrateAt < 2000000) {
+            calibrating = false;  // a double press: nothing was turned, and nothing should be switched or saved
+            notice("Too quick: press once, turn one full circle slowly, press again");
         } else {
             calibrating = false;
-            const float v = core::degreesPerCountFromFullTurn(mouse::latest().x - calibrateFrom);
-            if (v > 0) { c.degreesPerCount = v; save(L"DegreesPerCount", v); notice("Calibrated: %.5f deg/count", v); }
-            else if (mouse::handBack()) notice("No mouse movement seen. Switched mouse method: calibrate again");
-            else notice("Calibration failed: too little mouse movement");
+            const int64_t counts = mouse::latest().x - calibrateFrom;
+            const float v = core::degreesPerCountFromFullTurn(counts);
+            logLine("calibration: %lld counts, mouse source %s, result %.5f deg/count", static_cast<long long>(counts), mouse::source(), v);
+            if (v <= 0) {
+                if (mouse::handBack()) notice("No mouse movement seen. Switched mouse method: calibrate again");
+                else notice("Calibration failed: too little mouse movement");
+            } else if (!core::plausibleSensitivity(v)) {
+                notice("%.3f deg/count is not believable (expected 0.005 to 0.15): kept %.5f", v, c.degreesPerCount);
+            } else {
+                c.degreesPerCount = v;
+                save(L"DegreesPerCount", v);
+                notice("Calibrated: %.5f deg/count", v);
+            }
         }
     }
 }
@@ -460,6 +487,11 @@ static void onFrame(IDXGISwapChain* chain) {
     job.horizontalFov = c.fov;
     job.sampleUs = job.warp ? now : drawnUs;
     job.mask = c.mask;
+    if (c.thirdPerson) {
+        job.mask.orbit = 3.0f;  // the unit is arbitrary: only its ratio to the far distance in core.h counts
+        for (int i = 0; i < 4; ++i) job.mask.region[i] = c.region[i];
+    }
+    job.showRegion = c.showRegion && c.thirdPerson;
     job.showStats = c.stats;
     job.showGraph = c.graph;
     job.stats = &g_stats;
@@ -802,7 +834,7 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID) {
         g_module = module;
         DisableThreadLibraryCalls(module);
         openLog();
-        logLine("FrameWarp 5 (" __DATE__ ") loaded");
+        logLine("FrameWarp 6 (" __DATE__ ") loaded");
     }
     return TRUE;
 }
