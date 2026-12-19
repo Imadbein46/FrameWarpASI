@@ -6,13 +6,56 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
+#include <bcrypt.h>
+#include <dxgi1_4.h>
 
 static const char* kBlit = R"(
 Texture2D<float4> src : register(t0);
 float4 vs(uint i : SV_VertexID) : SV_Position { return float4((i << 1 & 2) * 2.0 - 1.0, 1.0 - (i & 2) * 2.0, 0, 1); }
 float4 ps(float4 p : SV_Position) : SV_Target { return src.Load(int3(p.xy, 0)); }
 )";
+
+// What decides whether NVIDIA's runtime accepts the work: its exact build, and the driver. Logged once.
+static std::string narrow(const wchar_t* text) {
+    char out[256] = {};
+    WideCharToMultiByte(CP_UTF8, 0, text, -1, out, sizeof(out) - 1, nullptr, nullptr);
+    return out;
+}
+static void logRuntime(const std::wstring& dir) {
+    const std::wstring path = dir + L"\\nvngx_latewarp.dll";
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) { logLine("nvngx_latewarp.dll: cannot be read (error %lu)", GetLastError()); return; }
+    LARGE_INTEGER size{};
+    GetFileSizeEx(file, &size);
+    char hex[65] = "?";
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0 && BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0) {
+        std::vector<UCHAR> buffer(1 << 16);
+        DWORD got = 0;
+        while (ReadFile(file, buffer.data(), DWORD(buffer.size()), &got, nullptr) && got) BCryptHashData(hash, buffer.data(), got, 0);
+        UCHAR digest[32] = {};
+        if (BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0)
+            for (int i = 0; i < 32; ++i) std::snprintf(hex + i * 2, 3, "%02X", digest[i]);
+    }
+    if (hash) BCryptDestroyHash(hash);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    CloseHandle(file);
+    char version[64] = "unknown";
+    DWORD ignored = 0;
+    if (const DWORD n = GetFileVersionInfoSizeW(path.c_str(), &ignored)) {
+        std::vector<char> data(n);
+        VS_FIXEDFILEINFO* info = nullptr;
+        UINT length = 0;
+        if (GetFileVersionInfoW(path.c_str(), 0, n, data.data()) && VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &length) && info)
+            std::snprintf(version, sizeof(version), "%u.%u.%u.%u", HIWORD(info->dwFileVersionMS), LOWORD(info->dwFileVersionMS),
+                          HIWORD(info->dwFileVersionLS), LOWORD(info->dwFileVersionLS));
+    }
+    logLine("nvngx_latewarp.dll: version %s, %lld bytes, SHA-256 %s", version, size.QuadPart, hex);
+    logLine("(the reference project was tested with 310.7.0, SHA-256 4CD075C1602458F731480DB39C8C84965FB15C36E77C5ECC3304A6C199A893D2)");
+}
 
 Compositor::~Compositor() {
     waitIdle();
@@ -68,6 +111,13 @@ bool Compositor::init(ID3D12Device* device, ID3D12CommandQueue* queue, const std
     if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
         SUCCEEDED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) && SUCCEEDED(adapter->GetDesc(&about)))
         nvidia_ = about.VendorId == 0x10DE;
+    if (adapter) {
+        LARGE_INTEGER umd{};
+        char text[64] = "unknown";
+        if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd)))  // NVIDIA packs 621.47 as 32.0.16.2147
+            std::snprintf(text, sizeof(text), "%d.%02d", (HIWORD(umd.LowPart) % 10) * 100 + LOWORD(umd.LowPart) / 100, LOWORD(umd.LowPart) % 100);
+        logLine("GPU: %s, driver %s", narrow(about.Description).c_str(), text);
+    }
 
     step("setup: overlay");
     ImGui::CreateContext();
@@ -145,7 +195,8 @@ bool Compositor::prepare(const D3D12_RESOURCE_DESC& d) {
 }
 
 // The flat depth (mask == null) or the no-warp mask, written once through an upload buffer.
-void Compositor::upload(Tex& t, Ptr<ID3D12Resource>& staging, const MaskSpec* mask) {
+void Compositor::upload(Tex& t, Ptr<ID3D12Resource>& staging, const MaskSpec& spec, bool asDepth) {
+    const core::Region region{spec.region[0], spec.region[1], spec.region[2], spec.region[3]};
     const D3D12_RESOURCE_DESC desc = t.res->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT foot{};
     UINT64 total = 0;
@@ -160,12 +211,12 @@ void Compositor::upload(Tex& t, Ptr<ID3D12Resource>& staging, const MaskSpec* ma
     for (UINT y = 0; y < height_; ++y) {
         uint8_t* row = map + y * foot.Footprint.RowPitch;
         for (UINT x = 0; x < width_; ++x) {
-            if (!mask) { reinterpret_cast<float*>(row)[x] = 0.5f; continue; }
-            const float dx = x + 0.5f - width_ * 0.5f, dy = y + 0.5f - height_ * 0.5f, r = mask->crosshairRadius * height_;
-            bool keep = dx * dx + dy * dy < r * r;
             const float u = (x + 0.5f) / width_, v = (y + 0.5f) / height_;
-            for (int i = 0; i < mask->rects; ++i) {
-                const float* q = mask->rect[i];
+            if (asDepth) { reinterpret_cast<float*>(row)[x] = core::depthForPixel(u, v, spec.orbit, region); continue; }
+            const float dx = x + 0.5f - width_ * 0.5f, dy = y + 0.5f - height_ * 0.5f, r = spec.crosshairRadius * height_;
+            bool keep = dx * dx + dy * dy < r * r;
+            for (int i = 0; i < spec.rects; ++i) {
+                const float* q = spec.rect[i];
                 keep = keep || (u >= q[0] && u < q[0] + q[2] && v >= q[1] && v < q[1] + q[3]);
             }
             row[x] = keep ? 255 : 0;
@@ -202,18 +253,23 @@ void Compositor::blit(Tex& source, int srvSlot, D3D12_CPU_DESCRIPTOR_HANDLE targ
 }
 
 bool Compositor::warp(ID3D12Resource* target, const FrameJob& job) {
+#ifndef FW_FAKE_NGX  // (FW_FAKE_NGX: a test build without NVIDIA's runtime. Never part of the real build.)
     if (!nvidia_) return false;
+#endif
+#ifndef FW_FAKE_NGX
     if (!latewarp_.tried()) {
         logLine("Frame Warp: starting NGX");
+        logRuntime(dir_);
         latewarp_.init(device_.Get(), dir_, dir_ + L"\\FrameWarp-ngx-logs");
     }
     if (!latewarp_.ready()) return false;
+#endif
 
     if (std::memcmp(&maskMade_, &job.mask, sizeof(MaskSpec)) != 0) { waitIdle(); maskMade_ = job.mask; filled_ = false; }
     const bool masked = job.mask.crosshairRadius > 0 || job.mask.rects > 0;
     if (!filled_) {
-        upload(depth_, depthStaging_, nullptr);
-        upload(mask_, maskStaging_, &job.mask);
+        upload(depth_, depthStaging_, job.mask, true);
+        upload(mask_, maskStaging_, job.mask, false);
         filled_ = true;
     }
 
@@ -229,7 +285,7 @@ bool Compositor::warp(ID3D12Resource* target, const FrameJob& job) {
     to(colour_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     to(output_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-    const core::Cameras c = core::makeCameras(job.yaw, job.pitch, job.horizontalFov, float(width_) / float(height_));
+    const core::Cameras c = core::makeCameras(job.yaw, job.pitch, job.horizontalFov, float(width_) / float(height_), job.mask.orbit);
     WarpInputs in;
     in.colour = colour_.res.Get();
     in.depth = depth_.res.Get();
@@ -242,11 +298,46 @@ bool Compositor::warp(ID3D12Resource* target, const FrameJob& job) {
     in.targetWorldToView = c.targetView;
     in.targetViewToClip = c.projection;
     step("Frame Warp: evaluate");
+#ifdef FW_FAKE_NGX
+    to(colour_, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    to(output_, D3D12_RESOURCE_STATE_COPY_DEST);
+    list_->CopyResource(output_.res.Get(), colour_.res.Get());
+    to(colour_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (frame_ == 5) {  // test only: dump the stand-in depth to a file once the GPU is done with it
+        const D3D12_RESOURCE_DESC d = depth_.res->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT foot{};
+        UINT64 total = 0;
+        device_->GetCopyableFootprints(&d, 0, 1, 0, &foot, nullptr, nullptr, &total);
+        D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC buf{D3D12_RESOURCE_DIMENSION_BUFFER, 0, total, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buf, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&depthDump_));
+        D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+        dst.pResource = depthDump_.Get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint = foot;
+        src.pResource = depth_.res.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        to(depth_, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        to(depth_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        dumpPitch_ = foot.Footprint.RowPitch;
+    }
+    if (frame_ == 9 && depthDump_) {
+        waitIdle();
+        uint8_t* map = nullptr;
+        if (SUCCEEDED(depthDump_->Map(0, nullptr, reinterpret_cast<void**>(&map)))) {
+            FILE* f = _wfopen((dir_ + L"\\depth.bin").c_str(), L"wb");
+            const uint32_t head[3] = {width_, height_, dumpPitch_};
+            std::fwrite(head, 4, 3, f);
+            std::fwrite(map, 1, size_t(dumpPitch_) * height_, f);
+            std::fclose(f);
+            depthDump_->Unmap(0, nullptr);
+        }
+    }
+#else
     if (!latewarp_.evaluate(list_.Get(), in)) {  // the target is untouched
         if (!warpFailed_) logLine("Frame Warp unavailable: %s. 0xBAD0000B means NGX could not initialise it here", latewarp_.status().c_str());
         warpFailed_ = true;
         return false;
     }
+#endif
 
     if (direct_) {
         to(output_, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -263,7 +354,7 @@ bool Compositor::warp(ID3D12Resource* target, const FrameJob& job) {
 }
 
 void Compositor::overlay(ID3D12Resource* target, const FrameJob& job) {
-    if (!job.showStats && !job.showGraph && !job.message) return;
+    if (!job.showStats && !job.showGraph && !job.message && !job.showRegion) return;
     if (imguiFormat_ != format_) {
         waitIdle();
         if (imguiFormat_ != DXGI_FORMAT_UNKNOWN) ImGui_ImplDX12_Shutdown();
@@ -291,6 +382,7 @@ void Compositor::overlay(ID3D12Resource* target, const FrameJob& job) {
         const char* warpText = !job.warpOn ? "OFF" : !nvidia_ ? "no NVIDIA GPU" : latewarp_.tried() && !latewarp_.ready() ? latewarp_.status().c_str()
                                : job.warp ? "ON" : "ON (paused)";
         ImGui::Text("Reflex 2 Frame Warp: %s", warpText);
+        ImGui::Text("Camera model: %s", job.mask.orbit > 0 ? "third person (orbit)" : "first person");
         ImGui::Text("Reflex low latency: %s", !job.reflexOn ? "OFF" : job.reflexAvailable ? "ON" : "unavailable");
         ImGui::Text("Mouse: %s   %.4f deg/count", job.mouseSource, job.degreesPerCount);
     }
@@ -302,6 +394,10 @@ void Compositor::overlay(ID3D12Resource* target, const FrameJob& job) {
         ImGui::TextUnformatted("frame time, 0-50 ms");
     }
     ImGui::End();
+    if (job.showRegion && job.mask.orbit > 0) {  // where the plugin believes the character is
+        const float* r = job.mask.region;
+        ImGui::GetBackgroundDrawList()->AddEllipse(ImVec2(r[0] * width_, r[1] * height_), ImVec2(r[2] * width_, r[3] * height_), IM_COL32(255, 60, 200, 255), 0.0f, 48, 2.0f);
+    }
     ImGui::Render();
     step("overlay: record");
 
@@ -332,7 +428,7 @@ void Compositor::readLatency(int i) {
 }
 
 void Compositor::run(ID3D12Resource* target, const FrameJob& job) {
-    if (stalls_ >= 3 || (!job.warp && !job.showStats && !job.showGraph && !job.message)) return;
+    if (stalls_ >= 3 || (!job.warp && !job.showStats && !job.showGraph && !job.message && !job.showRegion)) return;
     step("frame: preparing textures");
     const D3D12_RESOURCE_DESC desc = target->GetDesc();
     if (!prepare(desc)) {
