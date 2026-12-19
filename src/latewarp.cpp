@@ -1,6 +1,8 @@
 #include <DirectXMath.h>
 #include "latewarp.h"
 #include <nvsdk_ngx.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -50,6 +52,25 @@ bool Latewarp::init(ID3D12Device* device, const std::wstring& featureDir, const 
     // (The game's own Streamline has initialised NGX for this device already; this is a second user of it.
     // It is never shut down from here: that could take the game's features with it.)
     if (!check(NVSDK_NGX_D3D12_Init(kAppId, logDir.c_str(), device, &common, NVSDK_NGX_Version_API), "NGX init")) return false;
+    {   // Ask NVIDIA's runtime what it thinks of this machine. Only logged: the feature is tried regardless.
+        Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+        Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter)))) {
+            NVSDK_NGX_FeatureDiscoveryInfo info{};
+            info.SDKVersion = NVSDK_NGX_Version_API;
+            info.FeatureID = kLatewarpFeature;
+            info.Identifier.IdentifierType = NVSDK_NGX_Application_Identifier_Type_Application_Id;
+            info.Identifier.v.ApplicationId = kAppId;
+            info.ApplicationDataPath = logDir.c_str();
+            info.FeatureInfo = &common;
+            NVSDK_NGX_FeatureRequirement req{};
+            const NVSDK_NGX_Result r = NVSDK_NGX_D3D12_GetFeatureRequirements(adapter.Get(), &info, &req);
+            logf("Frame Warp: NVIDIA says: result 0x%08X, support bits 0x%X%s%s%s%s, minimum architecture 0x%X, minimum Windows %s", unsigned(r),
+                 unsigned(req.FeatureSupported), (req.FeatureSupported & 1) ? " check-not-present" : "", (req.FeatureSupported & 2) ? " driver-too-old" : "",
+                 (req.FeatureSupported & 4) ? " adapter-unsupported" : "", (req.FeatureSupported & 8) ? " os-too-old" : "", unsigned(req.MinHWArchitecture),
+                 req.MinOSVersion);
+        }
+    }
     if (!check(NVSDK_NGX_D3D12_AllocateParameters(&params_), "allocate parameters")) return false;
     supported_ = true;
     status_ = "ready";
