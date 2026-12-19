@@ -35,7 +35,10 @@ struct Cameras { float renderedView[16], targetView[16], projection[16]; };
 
 // Row-major, row-vector, x right, y up, z forward. yaw > 0 turns right, pitch > 0 looks down.
 // The drawn camera is taken as level and at the origin: the warp is rotation only, so depth does not matter.
-inline Cameras makeCameras(float yaw, float pitch, float horizontalFovDeg, float aspect) {
+// orbit > 0 models a third-person camera that swings round a point `orbit` units in front of it (the character):
+// the point stays where it is on screen and the picture is warped as the camera moves on its circle.
+// Units are arbitrary; only the ratio to the depth given by depthAt() counts.
+inline Cameras makeCameras(float yaw, float pitch, float horizontalFovDeg, float aspect, float orbit = 0.0f) {
     Cameras c{};
     for (int i = 0; i < 4; ++i) c.renderedView[i * 5] = c.targetView[i * 5] = 1.0f;
     const float sy = std::sin(yaw), cy = std::cos(yaw), sp = std::sin(pitch), cp = std::cos(pitch);
@@ -45,6 +48,8 @@ inline Cameras makeCameras(float yaw, float pitch, float horizontalFovDeg, float
         c.targetView[row * 4 + 1] = up[row];
         c.targetView[row * 4 + 2] = fwd[row];
     }
+    // The camera sits at (pivot - forward * orbit): its offset along its own axes is always (0, 0, -orbit).
+    c.renderedView[14] = c.targetView[14] = orbit;
     const float xs = 1.0f / std::tan(horizontalFovDeg * kPi / 360.0f), n = 0.1f, f = 1000.0f;
     c.projection[0] = xs;
     c.projection[5] = xs * aspect;
@@ -52,6 +57,23 @@ inline Cameras makeCameras(float yaw, float pitch, float horizontalFovDeg, float
     c.projection[11] = 1.0f;
     c.projection[14] = -n * f / (f - n);
     return c;
+}
+
+// Depth-buffer value (the projection of makeCameras) for a point `z` units in front of the camera.
+inline float depthAt(float z) {
+    const float n = 0.1f, f = 1000.0f;
+    return f / (f - n) - n * f / (f - n) / z;
+}
+
+// Where a third-person character is on screen, for the stand-in depth: an ellipse, in fractions of the screen.
+struct Region { float cx = 0.55f, cy = 0.62f, rx = 0.09f, ry = 0.28f; };
+
+// Stand-in depth of the pixel at (u, v), 0..1: the character at the orbit distance, everything else far away.
+// First person (orbit == 0): flat, since a turn on the spot does not need depth.
+inline float depthForPixel(float u, float v, float orbit, const Region& r) {
+    if (orbit <= 0.0f) return 0.5f;
+    const float dx = (u - r.cx) / r.rx, dy = (v - r.cy) / r.ry;
+    return depthAt(dx * dx + dy * dy < 1.0f ? orbit : orbit * 200.0f);
 }
 
 // Mouse counts to radians, limited so that a wrong sensitivity or a mouse spike cannot throw the picture away.
@@ -65,6 +87,8 @@ inline float degreesPerCountFromFullTurn(int64_t counts) {
     const int64_t n = counts < 0 ? -counts : counts;
     return n >= 200 ? 360.0f / static_cast<float>(n) : 0.0f;
 }
+// Mice and games give 0.005 to 0.15; outside that the counts were not the mouse turning the camera.
+inline bool plausibleSensitivity(float degreesPerCount) { return degreesPerCount >= 0.003f && degreesPerCount <= 0.15f; }
 
 class FrameStats {
 public:
